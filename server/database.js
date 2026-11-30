@@ -28,13 +28,20 @@ export function getPoolOptions(connectionString) {
   let clean = getConnectionString(connectionString);
   if (clean) {
     const url = new URL(clean);
-    // pg connection-string SSL options override its ssl object. Require both
-    // certificate-chain and hostname verification, regardless of URL options.
+    // pg connection-string SSL options override its ssl object. Strip them so
+    // the explicit ssl config below is authoritative.
     for (const key of ['ssl','sslmode','sslcert','sslkey','sslrootcert','uselibpqcompat']) url.searchParams.delete(key);
     clean = url.toString();
   }
-  return { connectionString: clean, ssl: { rejectUnauthorized: true,
-    ...(process.env.SUPABASE_DB_CA ? { ca: process.env.SUPABASE_DB_CA.replace(/\\n/g, '\n') } : {}) } };
+
+  const ca = process.env.SUPABASE_DB_CA ? process.env.SUPABASE_DB_CA.replace(/\\n/g, '\n') : undefined;
+  const rejectUnauthorized = process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false' ? false : true;
+  return {
+    connectionString: clean,
+    ssl: ca
+      ? { rejectUnauthorized: true, ca }
+      : { rejectUnauthorized }
+  };
 }
 
 export const supabase = process.env.SUPABASE_URL && process.env.SUPABASE_KEY

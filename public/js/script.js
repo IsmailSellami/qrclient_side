@@ -49,6 +49,15 @@ const qrRetryBtn = document.getElementById("qrRetryBtn");
 let html5QrCode = null;
 let qrScannerRunning = false;
 let qrTorchOn = false;
+let qrTorchSupported = false;
+let qrTorchProbedTrack = null;
+let qrTorchProbePromise = null;
+let qrTorchConstraintMode = null;
+let qrTorchTrustSettings = true;
+let qrTorchDebug = null;
+let qrTorchCameraId = null;
+let qrTorchCameraProbe = null;
+let qrTorchCameraUnavailable = false;
 let qrNativeStream = null;
 let qrNativeDetector = null;
 let qrNativeRafId = null;
@@ -1015,6 +1024,10 @@ function showQrModal() {
   qrCameraError.style.display = "none";
   qrCameraError.textContent = "";
   qrTorchOn = false;
+  qrTorchConstraintMode = null;
+  qrTorchTrustSettings = true;
+  qrTorchDebug = null;
+  qrTorchNoTrackReported = false;
   setTorchButton(false);
   if (qrFlashBtn) qrFlashBtn.style.display = "none";
   if (qrRetryBtn) qrRetryBtn.style.display = "none";
@@ -1040,6 +1053,26 @@ function hideCashModal() {
 }
 
 /* ===== QR Code Camera Scanner ===== */
+
+function cameraErrorMessage(err) {
+  const name = err && err.name;
+  if (name === "InsecureContextError") {
+    return "Caméra indisponible : ouvrez le site en HTTPS ou sur localhost.";
+  }
+  if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
+    return "Autorisation de la caméra refusée. Autorisez l'accès dans votre navigateur, puis réessayez.";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "Aucune caméra disponible sur cet appareil.";
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "La caméra est déjà utilisée par une autre application. Fermez-la, puis réessayez.";
+  }
+  if (name === "OverconstrainedError") {
+    return "La caméra disponible ne correspond pas aux réglages demandés.";
+  }
+  return "Impossible d'accéder à la caméra. Vérifiez les autorisations.";
+}
 
 function startQrScanner() {
   if (!qrModal.classList.contains('open') || qrScannerRunning) return qrStartPromise;
@@ -1075,7 +1108,7 @@ function startQrScanner() {
       refreshFlashButton();
     } catch (err) {
       if (current()) {
-        qrCameraError.textContent = "Impossible d'accéder à la caméra. Vérifiez les autorisations.";
+        qrCameraError.textContent = cameraErrorMessage(err);
         qrCameraError.style.display = 'block';
         qrRetryBtn.style.display = 'block';
       }
@@ -1101,12 +1134,112 @@ function loadHtml5QrcodeLib() {
   return html5QrcodeLibPromise;
 }
 
+function cameraBaseConstraints(deviceId) {
+  return deviceId && deviceId !== 'default'
+    ? { deviceId: { exact: deviceId } }
+    : { facingMode: "environment" };
+}
+
+// Some Android phones expose several rear cameras. Chrome can pick one that
+// has no torch (macro/depth/ultra-wide), even though another rear camera does.
+// Probe the default camera first, then each video input, and remember the one
+// whose track actually exposes torch.
+async function probeCameraTorch(deviceId) {
+  const base = cameraBaseConstraints(deviceId);
+  let stream = null;
+  try {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { ...base, torch: false }, audio: false });
+    } catch {
+      stream = await navigator.mediaDevices.getUserMedia({ video: base, audio: false });
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track) return { supported: false };
+    for (const delay of [0, 120, 300]) {
+      if (delay) await waitBriefly(delay);
+      if (track.readyState !== 'live') break;
+      const caps = torchCapabilities(track);
+      const settings = torchSettings(track);
+      if (caps && caps.torch === true) {
+        return { supported: true, deviceId: settings?.deviceId || deviceId || 'default' };
+      }
+      if (settings && typeof settings.torch === 'boolean') {
+        return { supported: true, deviceId: settings?.deviceId || deviceId || 'default' };
+      }
+    }
+    return { supported: false, deviceId: torchSettings(track)?.deviceId || deviceId || null };
+  } catch {
+    return { supported: false };
+  } finally {
+    stream?.getTracks().forEach(track => track.stop());
+    // Give Android a moment to release the camera before reopening it. Without
+    // this pause, rapid probing can fail with NotReadableError and wrongly
+    // report that no torch-capable camera exists.
+    await waitBriefly(180);
+  }
+}
+
+async function findTorchCameraId() {
+  if (qrTorchCameraId) return qrTorchCameraId;
+  if (qrTorchCameraUnavailable) return null;
+  if (qrTorchCameraProbe) return qrTorchCameraProbe;
+  if (!navigator.mediaDevices?.getUserMedia) return null;
+  const profile = deviceProfile();
+  if (!profile.mobileHint || profile.tabletHint || profile.iPad) return null;
+  if (!profile.supportedConstraint && !profile.chromiumish && !profile.iosTorchVersion) return null;
+  qrTorchCameraProbe = (async () => {
+    try {
+      const first = await probeCameraTorch(null);
+      if (first.supported) {
+        qrTorchCameraId = first.deviceId || 'default';
+        return qrTorchCameraId;
+      }
+      let devices = [];
+      try { devices = await navigator.mediaDevices.enumerateDevices(); } catch {}
+      const seen = new Set(first.deviceId ? [first.deviceId] : []);
+      const inputs = devices
+        .filter(device => device.kind === 'videoinput' && device.deviceId && !seen.has(device.deviceId))
+        .slice(0, 5);
+      for (const input of inputs) {
+        const result = await probeCameraTorch(input.deviceId);
+        if (result.supported) {
+          qrTorchCameraId = result.deviceId || input.deviceId;
+          return qrTorchCameraId;
+        }
+      }
+      // Every camera was probed and none exposed torch. Cache the negative
+      // result so reopening the scanner stays fast.
+      qrTorchCameraUnavailable = true;
+      return null;
+    } catch {
+      // A transient failure (camera busy) must not permanently disable torch.
+      return null;
+    } finally {
+      qrTorchCameraProbe = null;
+    }
+  })();
+  return qrTorchCameraProbe;
+}
+
 async function requestCameraStream() {
+  // getUserMedia is only exposed in secure contexts. The Dev Tunnel URL is
+  // HTTPS, so it qualifies just like localhost or a deployed HTTPS site.
+  if (typeof window !== "undefined" && window.isSecureContext === false) {
+    const err = new Error("Secure context required for camera access");
+    err.name = "InsecureContextError";
+    throw err;
+  }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error("Caméra non disponible (connexion non sécurisée ou navigateur non supporté)");
   }
+  let torchCamera = null;
+  try { torchCamera = await findTorchCameraId(); } catch {}
+  const base = cameraBaseConstraints(torchCamera);
+  // Some WebKit versions only expose torch capability when a torch constraint
+  // is present at camera-open time. Unknown constraints are ignored elsewhere.
   const attempts = [
-    { video: { facingMode: "environment" }, audio: false },
+    { video: { ...base, torch: false }, audio: false },
+    { video: base, audio: false },
     { video: true, audio: false },
   ];
   let lastErr = null;
@@ -1115,6 +1248,8 @@ async function requestCameraStream() {
       return await navigator.mediaDevices.getUserMedia(constraints);
     } catch (err) {
       lastErr = err;
+      // Do not retry a denied permission with different camera constraints.
+      if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError" || err.name === "SecurityError")) break;
       console.warn("[QR] getUserMedia attempt failed:", JSON.stringify(constraints), err && err.name, err && err.message);
     }
   }
@@ -1215,14 +1350,33 @@ async function startHtml5QrScanner(current) {
     disableFlip: true,
   };
 
+  let torchCamera = null;
+  try { torchCamera = await findTorchCameraId(); } catch {}
+  if (!current()) return;
+  const base = cameraBaseConstraints(torchCamera);
+
   qrLibraryStarting = true;
   try {
-    await scanner.start(
-      { facingMode: "environment" },
-      config,
-      onQrScanned,
-      () => {}
-    );
+    try {
+      // Asking for torch=false while opening the camera makes WebKit expose
+      // the real torch capability; the LED stays off until the user taps.
+      await scanner.start(
+        { ...base, torch: false },
+        config,
+        onQrScanned,
+        () => {}
+      );
+    } catch (err) {
+      // Browsers that reject the torch key still get the normal camera.
+      try { await scanner.stop(); } catch {}
+      try { scanner.clear(); } catch {}
+      await scanner.start(
+        base,
+        config,
+        onQrScanned,
+        () => {}
+      );
+    }
   } finally {
     qrLibraryStarting = false;
   }
@@ -1233,31 +1387,285 @@ async function startHtml5QrScanner(current) {
 }
 
 function getActiveCameraTrack() {
-  const stream = qrNativeStream || document.querySelector('#qr-reader video')?.srcObject;
+  const stream = qrNativeStream
+    || document.querySelector('#qr-reader video')?.srcObject
+    || html5QrCode?.renderedCamera?.mediaStream;
   return stream?.getVideoTracks().find(track => track.readyState === 'live') || null;
 }
 
-function trackSupportsTorch(track) {
-  // WebKit and some Android camera tracks omit torch from capabilities/settings
-  // even when applyConstraints({advanced:[{torch:true}]}) is supported.
-  return Boolean(track && track.readyState === 'live' && typeof track.applyConstraints === 'function');
+function torchCapabilities(track) {
+  try {
+    return typeof track?.getCapabilities === 'function' ? track.getCapabilities() : null;
+  } catch { return null; }
 }
 
-function torchConstraints(track, on) {
-  const current = track.getConstraints?.() || {};
-  // A basic torch constraint is mandatory; putting torch only in `advanced`
-  // makes unsupported browsers silently ignore it because advanced sets are
-  // optional. Keep the camera's existing facing/resolution constraints.
-  return { ...current, torch: on };
+function torchSettings(track) {
+  try {
+    return typeof track?.getSettings === 'function' ? track.getSettings() : null;
+  } catch { return null; }
+}
+
+function torchDebugCopy(value) {
+  try { return value ? JSON.parse(JSON.stringify(value)) : null; } catch { return null; }
+}
+
+function waitBriefly(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Capabilities can be empty immediately after getUserMedia() on some Android
+// devices; wait for them to settle instead of declaring "unavailable" too early.
+function reportedTorchSupport(track) {
+  const caps = torchCapabilities(track);
+  if (caps && caps.torch === true) return 'capabilities';
+  const settings = torchSettings(track);
+  if (settings && typeof settings.torch === 'boolean') return 'settings';
+  return null;
+}
+
+async function waitForReportedTorch(track) {
+  for (const delay of [0, 120, 300, 600]) {
+    if (delay) await waitBriefly(delay);
+    if (!track || track.readyState !== 'live') return null;
+    const reason = reportedTorchSupport(track);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function deviceProfile() {
+  const ua = navigator.userAgent || '';
+  const touch = navigator.maxTouchPoints || 0;
+  const compactSide = Math.min(screen.width || 0, screen.height || 0);
+  const iPhone = /iPhone|iPod/i.test(ua);
+  const iPad = /iPad/i.test(ua) || (/Macintosh/.test(ua) && touch > 1);
+  const android = /Android/i.test(ua);
+  const mobileHint = /Android|iPhone|iPod|Mobile|Windows Phone/i.test(ua) ||
+    (touch > 0 && compactSide > 0 && compactSide <= 600);
+  const tabletHint = /iPad|Tablet|Kindle|Silk|PlayBook/i.test(ua) ||
+    (/Macintosh/.test(ua) && touch > 1) ||
+    (touch > 1 && compactSide > 600 && !iPhone && !iPad);
+  let iosMajor = 0;
+  let iosMinor = 0;
+  const iosMatch = ua.match(/(?:iPhone\s+OS|OS)\s+(\d+)[_.](\d+)/) || (iPhone ? ua.match(/Version\/(\d+)\.(\d+)/) : null);
+  if (iosMatch) {
+    iosMajor = Number(iosMatch[1]);
+    iosMinor = Number(iosMatch[2]);
+  }
+  let supportedConstraint = false;
+  try {
+    supportedConstraint = navigator.mediaDevices?.getSupportedConstraints?.().torch === true;
+  } catch {}
+  // Chromium-based Android browsers (Chrome, Samsung Internet, Opera, Edge)
+  // implement the advanced torch constraint even when older versions omit it
+  // from getSupportedConstraints(). Firefox does not implement torch.
+  const chromiumish = /Chrome|CriOS|Edg|OPR|SamsungBrowser/i.test(ua) && !/Firefox|FxiOS/i.test(ua);
+  return {
+    ua,
+    iPhone,
+    iPad,
+    android,
+    mobileHint,
+    tabletHint,
+    iosMajor,
+    iosMinor,
+    supportedConstraint,
+    chromiumish,
+    iosTorchVersion: iPhone && (iosMajor > 17 || (iosMajor === 17 && iosMinor >= 4)),
+    staleIosSettings: iPhone && iosMajor === 18 && iosMinor < 4,
+  };
+}
+
+// A resolved constraint is only trusted as proof on browsers that are known to
+// implement torch control. Otherwise getCapabilities()/getSettings() must prove it.
+function canTrustAcceptedTorchConstraint(profile, mode) {
+  if (!profile.mobileHint || profile.tabletHint || profile.iPad) return false;
+  if (profile.iosTorchVersion) return true;
+  if (!profile.iPhone && (profile.supportedConstraint || profile.chromiumish)) return mode === 'advanced';
+  return false;
+}
+
+function baseTorchConstraints(track) {
+  let current = {};
+  try { current = track.getConstraints?.() || {}; } catch {}
+  const base = {};
+  for (const [key, value] of Object.entries(current)) {
+    if (key !== 'torch' && key !== 'advanced') base[key] = value;
+  }
+  return base;
+}
+
+async function resetTorch(track, mode) {
+  if (!track || track.readyState !== 'live') return;
+  const base = baseTorchConstraints(track);
+  const attempts = mode === 'advanced'
+    ? [{ ...base, advanced: [{ torch: false }] }, { ...base, torch: false }]
+    : [{ ...base, torch: false }, { ...base, advanced: [{ torch: false }] }];
+  // Apply both forms: a browser can silently accept one constraint without
+  // actually changing the hardware torch.
+  for (const constraints of attempts) {
+    try { await track.applyConstraints(constraints); } catch {}
+  }
+}
+
+// Determine whether the active camera track really exposes a controllable
+// flashlight. iOS 17.4+ controls torch but may not report it correctly in
+// getSettings(), so a documented constraint form is trusted on those phones.
+async function ensureTorchSupport(track) {
+  if (!track || track.readyState !== 'live' || typeof track.applyConstraints !== 'function') return false;
+  if (qrTorchProbedTrack === track) return qrTorchSupported;
+  if (qrTorchProbePromise) return qrTorchProbePromise;
+  qrTorchProbePromise = (async () => {
+    let supported = false;
+    let mode = null;
+    let trustSettings = true;
+    let reason = 'unsupported';
+    const profile = deviceProfile();
+    const debug = {
+      secure: window.isSecureContext,
+      userAgent: profile.ua,
+      mobile: profile.mobileHint,
+      tablet: profile.tabletHint,
+      phone: profile.mobileHint && !profile.tabletHint && !profile.iPad,
+      android: profile.android,
+      iPhone: profile.iPhone,
+      iosVersion: profile.iosMajor ? `${profile.iosMajor}.${profile.iosMinor}` : null,
+      supportedConstraint: profile.supportedConstraint,
+      chromiumish: profile.chromiumish,
+      selectedCamera: qrTorchCameraId,
+      capabilities: torchDebugCopy(torchCapabilities(track)),
+      settings: torchDebugCopy(torchSettings(track)),
+      reported: null,
+      probes: [],
+      supported: false,
+      reason,
+    };
+    window.__sellamiTorchDebug = debug;
+    try {
+      debug.capabilities = torchDebugCopy(torchCapabilities(track));
+      debug.settings = torchDebugCopy(torchSettings(track));
+      // Keep the button unavailable on desktops/tablets, and on iOS versions
+      // whose WebKit had no torch support, even if a mock reports it.
+      if (!profile.mobileHint || profile.tabletHint || profile.iPad) {
+        reason = 'unsupported-device';
+      } else if (profile.iPhone && !profile.iosTorchVersion) {
+        reason = 'unsupported-ios-version';
+      } else {
+        debug.reported = await waitForReportedTorch(track);
+        debug.capabilities = torchDebugCopy(torchCapabilities(track));
+        debug.settings = torchDebugCopy(torchSettings(track));
+        if (debug.reported) {
+          supported = true;
+          mode = 'standard';
+          trustSettings = !profile.staleIosSettings;
+          reason = `reported:${debug.reported}`;
+        } else {
+          const base = baseTorchConstraints(track);
+          try {
+            await track.applyConstraints({ ...base, torch: true });
+            debug.probes.push({ form: 'standard', resolved: true });
+            const after = torchSettings(track);
+            debug.afterStandard = torchDebugCopy(after);
+            if (after && after.torch === true) {
+              supported = true;
+              mode = 'standard';
+              reason = 'standard-probe';
+            } else if (canTrustAcceptedTorchConstraint(profile, 'standard')) {
+              supported = true;
+              mode = 'standard';
+              trustSettings = false;
+              reason = 'trusted-standard-constraint';
+            }
+          } catch (err) {
+            debug.probes.push({ form: 'standard', error: err?.name || String(err) });
+          }
+          if (!supported) {
+            try {
+              await track.applyConstraints({ ...base, advanced: [{ torch: true }] });
+              debug.probes.push({ form: 'advanced', resolved: true });
+              const after = torchSettings(track);
+              debug.afterAdvanced = torchDebugCopy(after);
+              if (after && after.torch === true) {
+                supported = true;
+                mode = 'advanced';
+                reason = 'advanced-probe';
+              } else if (canTrustAcceptedTorchConstraint(profile, 'advanced')) {
+                supported = true;
+                mode = 'advanced';
+                trustSettings = false;
+                reason = 'trusted-advanced-constraint';
+              }
+            } catch (err) {
+              debug.probes.push({ form: 'advanced', error: err?.name || String(err) });
+            }
+          }
+        }
+        await resetTorch(track, mode);
+      }
+    } catch (err) {
+      reason = `probe-error:${err?.name || 'unknown'}`;
+    }
+    debug.supported = supported;
+    debug.mode = mode;
+    debug.trustSettings = trustSettings;
+    debug.reason = reason;
+    console.info('[QR][Torch] detection', debug);
+    qrTorchProbedTrack = track;
+    qrTorchSupported = supported;
+    qrTorchConstraintMode = supported ? mode : null;
+    qrTorchTrustSettings = trustSettings;
+    qrTorchProbePromise = null;
+    return supported;
+  })();
+  return qrTorchProbePromise;
+}
+
+// Prefer the form proven during detection, but fall back to the other form so
+// iOS/WebKit and Android/Chrome both control the physical LED.
+async function applyTorch(track, on) {
+  const base = baseTorchConstraints(track);
+  const standard = { ...base, torch: on };
+  const advanced = { ...base, advanced: [{ torch: on }] };
+  const attempts = qrTorchConstraintMode === 'advanced' ? [advanced, standard] : [standard, advanced];
+  let lastErr = null;
+  let applied = false;
+  for (const constraints of attempts) {
+    try {
+      await track.applyConstraints(constraints);
+      applied = true;
+      // A browser may accept a constraint without changing the LED. When it
+      // reports torch accurately, use that as proof this form works. When it
+      // omits or reports a stale value, try the other form as well.
+      if (qrTorchTrustSettings) {
+        const settings = torchSettings(track);
+        if (settings && typeof settings.torch === 'boolean' && settings.torch !== on) {
+          applied = false;
+          lastErr = new Error('Torch could not be changed');
+          continue;
+        }
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  if (applied) return;
+  throw lastErr || new Error('Torch could not be changed');
 }
 
 function stopQrScanner() {
   qrScannerGeneration++;
   const track = getActiveCameraTrack();
   // Request off before releasing the stream; stop() also releases the hardware.
-  if (trackSupportsTorch(track)) {
-    try { void track.applyConstraints(torchConstraints(track, false)).catch(() => {}); } catch {}
+  if (track && qrTorchOn) {
+    try { void applyTorch(track, false).catch(() => {}); } catch {}
   }
+  qrTorchProbedTrack = null;
+  qrTorchSupported = false;
+  qrTorchProbePromise = null;
+  qrTorchConstraintMode = null;
+  qrTorchTrustSettings = true;
+  qrTorchDebug = null;
+  qrTorchNoTrackReported = false;
   const streams = new Set([qrNativeStream, document.querySelector('#qr-reader video')?.srcObject]);
   for (const stream of streams) stream?.getTracks().forEach(t => t.stop());
   if (qrNativeVideo && qrNativeRafId !== null) {
@@ -1298,31 +1706,48 @@ function setTorchButton(on) {
 
 async function toggleTorch() {
   const track = getActiveCameraTrack();
-  if (!qrScannerRunning || !trackSupportsTorch(track)) return refreshFlashButton();
+  if (!qrScannerRunning || !track) return refreshFlashButton();
+  const supported = await ensureTorchSupport(track);
+  if (!supported || track !== getActiveCameraTrack() || !qrScannerRunning) return refreshFlashButton();
   qrFlashBtn.disabled = true;
   try {
     const next = !qrTorchOn;
-    await track.applyConstraints(torchConstraints(track, next));
-    if (track !== getActiveCameraTrack() || !qrScannerRunning) return;
-    // Some Safari releases report stale getSettings().torch values, so the
-    // accepted mandatory constraint is the success signal.
+    await applyTorch(track, next);
+    if (track !== getActiveCameraTrack() || !qrScannerRunning) {
+      // Scanner closed while the constraint was pending; leave no torch on.
+      try { await applyTorch(track, false); } catch {}
+      return;
+    }
     qrTorchOn = next;
     setTorchButton(next);
     qrFlashBtn.disabled = false;
   } catch (err) {
+    // A rejected constraint means this device cannot control the torch.
     if (track !== getActiveCameraTrack() || !qrScannerRunning) return;
+    try { await applyTorch(track, false); } catch {}
     qrTorchOn = false;
+    qrTorchSupported = false;
+    qrTorchProbedTrack = track;
+    qrTorchProbePromise = null;
+    qrTorchConstraintMode = null;
+    qrTorchTrustSettings = true;
+    qrTorchDebug = null;
+  qrTorchNoTrackReported = false;
+    qrFlashBtn.disabled = true;
     setTorchButton(false);
     qrFlashBtn.textContent = 'Lampe indisponible sur cet appareil';
-    qrFlashBtn.disabled = false;
     // Scanning continues when a device rejects torch constraints.
   }
 }
 
-function refreshFlashButton() {
-  const supported = trackSupportsTorch(getActiveCameraTrack());
-  qrFlashBtn.style.display = qrScannerRunning ? 'block' : 'none';
+async function refreshFlashButton() {
+  const track = getActiveCameraTrack();
+  const supported = track ? await ensureTorchSupport(track) : false;
+  if (!qrScannerRunning || track !== getActiveCameraTrack()) return;
+  qrTorchSupported = supported;
+  qrFlashBtn.style.display = 'block';
   qrFlashBtn.disabled = !supported;
+  qrFlashBtn.title = supported ? 'Lampe torche de la caméra' : (qrTorchDebug?.reason || 'Lampe non prise en charge par ce navigateur');
   setTorchButton(qrTorchOn);
   if (!supported) qrFlashBtn.textContent = 'Lampe indisponible sur cet appareil';
 }

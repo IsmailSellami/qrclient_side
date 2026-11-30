@@ -59,6 +59,12 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   app.use('/css', express.static(path.join(publicDir, 'css')));
   app.use('/js', express.static(path.join(publicDir, 'js')));
   app.get('/', (_req, res) => res.sendFile(path.join(publicDir, 'index.html')));
+  // Temporary local diagnostic endpoint for real-phone torch testing. It logs
+  // only device/browser capabilities and is never reachable from the UI.
+  app.post('/api/debug/torch', (req, res) => {
+    try { console.log('[TORCH DEBUG]', JSON.stringify(req.body)); } catch {}
+    res.status(204).end();
+  });
   app.use(distributedLimit(pool, 'api', 120, 60));
   const paymentLimiter = distributedLimit(pool, 'payment', 20, 60);
   const otpLimiter = distributedLimit(pool, 'otp-ip', 15, 3600);

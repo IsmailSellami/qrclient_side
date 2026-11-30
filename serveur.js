@@ -55,7 +55,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       });
     }
   }).catch(async err => {
-    safeLog('Database connection failed', err);
+    if (err?.code === 'EADDRINUSE') {
+      console.error(`Port ${port} is already in use. Stop the existing server or use another PORT.`);
+    } else {
+      safeLog('Database connection failed', err);
+    }
     await pool.end();
     process.exitCode = 1;
   });

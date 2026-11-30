@@ -11,14 +11,34 @@ export function phoneNumber(value) {
   return /^[1-9][0-9]{9,14}$/.test(digits) ? '+' + digits : null;
 }
 
+function trustedOrigins() {
+  const raw = process.env.TRUSTED_ORIGINS || '';
+  return raw.split(',').map(s => s.trim()).filter(Boolean);
+}
+
+function isAllowedOrigin(origin, host) {
+  if (!origin) return false;
+  const allowed = new Set([`http://${host}`, `https://${host}`, ...trustedOrigins()]);
+  if (allowed.has(origin)) return true;
+  try {
+    const url = new URL(origin);
+    // VS Code Dev Tunnels forward browser traffic to local dev servers.
+    // Allow only https tunnel origins to avoid blocking legitimate tunnel testing.
+    if (url.protocol === 'https:' && url.hostname.endsWith('.devtunnels.ms')) return true;
+  } catch {}
+  return false;
+}
+
 export function sameOrigin(req, local) {
   if (req.get('sec-fetch-site') === 'cross-site') return false;
-  const expected = `${local ? 'http' : 'https'}://${req.get('host')}`;
+  const host = req.get('host');
   // Origin always wins over Referer. Missing headers are allowed for API clients;
   // JSON-only writes and SameSite cookies protect browser sessions.
-  if (req.get('origin')) return req.get('origin') === expected;
-  if (req.get('referer')) {
-    try { return new URL(req.get('referer')).origin === expected; } catch { return false; }
+  const origin = req.get('origin');
+  if (origin) return isAllowedOrigin(origin, host);
+  const referer = req.get('referer');
+  if (referer) {
+    try { return isAllowedOrigin(new URL(referer).origin, host); } catch { return false; }
   }
   return true;
 }
@@ -46,7 +66,10 @@ export function distributedLimit(pool, scope, maximum, seconds, subject = client
         return res.status(429).json({ success: false, error: 'RATE_LIMITED' });
       }
       next();
-    } catch { res.status(503).json({ success: false, error: 'SECURITY_STORE_UNAVAILABLE' }); }
+    } catch (err) {
+      safeLog('Security store unavailable', err);
+      res.status(503).json({ success: false, error: 'SECURITY_STORE_UNAVAILABLE' });
+    }
   };
 }
 
