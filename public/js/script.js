@@ -1027,7 +1027,6 @@ function showQrModal() {
   qrTorchConstraintMode = null;
   qrTorchTrustSettings = true;
   qrTorchDebug = null;
-  qrTorchNoTrackReported = false;
   setTorchButton(false);
   if (qrFlashBtn) qrFlashBtn.style.display = "none";
   if (qrRetryBtn) qrRetryBtn.style.display = "none";
@@ -1071,7 +1070,9 @@ function cameraErrorMessage(err) {
   if (name === "OverconstrainedError") {
     return "La caméra disponible ne correspond pas aux réglages demandés.";
   }
-  return "Impossible d'accéder à la caméra. Vérifiez les autorisations.";
+  // Unknown/browser-specific failures: keep the UI clean instead of showing a
+  // generic "check permissions" message that may not be accurate.
+  return "";
 }
 
 function startQrScanner() {
@@ -1108,8 +1109,14 @@ function startQrScanner() {
       refreshFlashButton();
     } catch (err) {
       if (current()) {
-        qrCameraError.textContent = cameraErrorMessage(err);
-        qrCameraError.style.display = 'block';
+        const message = cameraErrorMessage(err);
+        if (message) {
+          qrCameraError.textContent = message;
+          qrCameraError.style.display = 'block';
+        } else {
+          qrCameraError.textContent = '';
+          qrCameraError.style.display = 'none';
+        }
         qrRetryBtn.style.display = 'block';
       }
       await stopQrScanner();
@@ -1329,15 +1336,44 @@ async function startNativeQrScanner(current) {
   scheduleNext();
 }
 
+function isCameraPermissionError(err) {
+  const name = err && err.name;
+  return name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError";
+}
+
+// html5-qrcode rejects with plain strings like
+// "Error getting userMedia, error = NotAllowedError: Permission denied".
+// Convert those back into a named Error so the UI can show a specific message
+// (permission denied, no camera, camera busy, ...) instead of nothing.
+function normalizeCameraError(err) {
+  if (err && typeof err === "object" && typeof err.name === "string" && err.name) return err;
+  const text = typeof err === "string" ? err : (err && err.message) || "";
+  const known = [
+    "NotAllowedError",
+    "PermissionDeniedError",
+    "SecurityError",
+    "NotFoundError",
+    "DevicesNotFoundError",
+    "NotReadableError",
+    "TrackStartError",
+    "OverconstrainedError",
+  ];
+  const normalized = new Error(text || "Camera access failed");
+  const name = known.find(candidate => text.includes(candidate));
+  if (name) normalized.name = name;
+  return normalized;
+}
+
+// html5-qrcode only accepts a camera config object with exactly ONE key
+// ("facingMode" or "deviceId"). Passing a second key such as "torch" makes its
+// createVideoConstraints() throw synchronously, which leaves its state machine
+// stuck "under transition" forever - every later start() then fails, so the
+// webcam never opens on desktops (e.g. Windows) where the native BarcodeDetector
+// is unavailable and this library is the only scanner. Always pass one key and
+// use a fresh scanner instance per attempt.
 async function startHtml5QrScanner(current) {
   if (qrScannerRunning) return;
   if (typeof Html5Qrcode === "undefined") throw new Error("Html5Qrcode not loaded");
-
-  const container = document.getElementById("qr-reader");
-  if (container) clearElement(container);
-
-  const scanner = new Html5Qrcode("qr-reader");
-  html5QrCode = scanner;
 
   const config = {
     fps: 30,
@@ -1353,36 +1389,71 @@ async function startHtml5QrScanner(current) {
   let torchCamera = null;
   try { torchCamera = await findTorchCameraId(); } catch {}
   if (!current()) return;
-  const base = cameraBaseConstraints(torchCamera);
+
+  // Order matters: prefer the rear/torch camera on phones, then fall back to
+  // any camera. Desktop laptops usually only have a user-facing camera, so
+  // "environment" can fail and "user" must be tried.
+  const attempts = [];
+  if (torchCamera && torchCamera !== "default") {
+    attempts.push({ deviceId: { exact: torchCamera } });
+  }
+  attempts.push({ facingMode: "environment" });
+  attempts.push({ facingMode: "user" });
+
+  const startWith = async cameraConfig => {
+    const container = document.getElementById("qr-reader");
+    if (container) clearElement(container);
+    const scanner = new Html5Qrcode("qr-reader");
+    html5QrCode = scanner;
+    try {
+      await scanner.start(cameraConfig, config, onQrScanned, () => {});
+      return true;
+    } catch (err) {
+      try { await scanner.stop(); } catch {}
+      try { scanner.clear(); } catch {}
+      if (html5QrCode === scanner) html5QrCode = null;
+      throw normalizeCameraError(err);
+    }
+  };
 
   qrLibraryStarting = true;
   try {
-    try {
-      // Asking for torch=false while opening the camera makes WebKit expose
-      // the real torch capability; the LED stays off until the user taps.
-      await scanner.start(
-        { ...base, torch: false },
-        config,
-        onQrScanned,
-        () => {}
-      );
-    } catch (err) {
-      // Browsers that reject the torch key still get the normal camera.
-      try { await scanner.stop(); } catch {}
-      try { scanner.clear(); } catch {}
-      await scanner.start(
-        base,
-        config,
-        onQrScanned,
-        () => {}
-      );
+    let lastErr = null;
+    for (const cameraConfig of attempts) {
+      if (!current()) return;
+      try {
+        await startWith(cameraConfig);
+        return;
+      } catch (err) {
+        lastErr = err;
+        // Never hammer a denied permission with more camera requests.
+        if (isCameraPermissionError(err)) throw err;
+      }
     }
+
+    // Last resort: enumerate the real inputs. Some browsers need an explicit
+    // deviceId even when "facingMode: user" is not honoured.
+    if (current()) {
+      let devices = [];
+      try { devices = await Html5Qrcode.getCameras(); } catch (err) {
+        const normalized = normalizeCameraError(err);
+        if (isCameraPermissionError(normalized)) throw normalized;
+      }
+      const device = Array.isArray(devices) ? devices.find(d => d && d.id) : null;
+      if (device) {
+        try {
+          await startWith({ deviceId: { exact: device.id } });
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (isCameraPermissionError(err)) throw err;
+        }
+      }
+    }
+
+    throw lastErr || new Error("Camera access denied");
   } finally {
     qrLibraryStarting = false;
-  }
-  if (!current()) {
-    html5QrCode = scanner;
-    await stopQrScanner();
   }
 }
 
@@ -1665,7 +1736,6 @@ function stopQrScanner() {
   qrTorchConstraintMode = null;
   qrTorchTrustSettings = true;
   qrTorchDebug = null;
-  qrTorchNoTrackReported = false;
   const streams = new Set([qrNativeStream, document.querySelector('#qr-reader video')?.srcObject]);
   for (const stream of streams) stream?.getTracks().forEach(t => t.stop());
   if (qrNativeVideo && qrNativeRafId !== null) {
@@ -1732,7 +1802,6 @@ async function toggleTorch() {
     qrTorchConstraintMode = null;
     qrTorchTrustSettings = true;
     qrTorchDebug = null;
-  qrTorchNoTrackReported = false;
     qrFlashBtn.disabled = true;
     setTorchButton(false);
     qrFlashBtn.textContent = 'Lampe indisponible sur cet appareil';
@@ -1796,47 +1865,6 @@ function extractToken(input) {
   return null;
 }
 
-function showCustomerVerification(token) {
-  qrResult.className = 'qr-result';
-  qrResult.replaceChildren();
-  const message = document.createElement('p');
-  message.textContent = 'Pour protéger votre solde, confirmez le numéro enregistré sur votre carte.';
-  const send = document.createElement('button');
-  send.type = 'button';
-  send.className = 'verification-button';
-  send.textContent = 'Recevoir un code SMS';
-  const code = document.createElement('input');
-  code.type = 'text'; code.inputMode = 'numeric'; code.autocomplete = 'one-time-code';
-  code.maxLength = 10; code.setAttribute('aria-label', 'Code SMS');
-  code.placeholder = 'Code SMS'; code.hidden = true;
-  const verify = document.createElement('button');
-  verify.type = 'button'; verify.textContent = 'Vérifier le code'; verify.hidden = true;
-  verify.className = 'verification-button';
-  const status = document.createElement('p'); status.setAttribute('role', 'status');
-  send.addEventListener('click', async () => {
-    send.disabled = true;
-    try {
-      const response = await fetch('/api/auth/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({token}) });
-      if (!response.ok) throw new Error();
-      status.textContent = 'Si votre carte possède un numéro valide, un code a été envoyé. Sinon, contactez le gérant.';
-      code.hidden = verify.hidden = false;
-      code.focus();
-    } catch { status.textContent = 'Envoi indisponible. Réessayez plus tard ou contactez le gérant.'; }
-    finally { send.disabled = false; }
-  });
-  verify.addEventListener('click', async () => {
-    verify.disabled = true;
-    try {
-      const response = await fetch('/api/auth/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({token, code: code.value.trim()}) });
-      code.value = '';
-      if (!response.ok) throw new Error();
-      await verifyQrCode(token);
-    } catch { status.textContent = 'Code invalide ou expiré. Réessayez ou contactez le gérant.'; }
-    finally { verify.disabled = false; }
-  });
-  qrResult.append(message, send, code, verify, status);
-}
-
 async function verifyQrCode(qrId) {
   const generation = qrScannerGeneration;
   const current = () => generation === qrScannerGeneration && qrModal.classList.contains('open');
@@ -1855,12 +1883,7 @@ async function verifyQrCode(qrId) {
   resetLoyaltyUI();
 
   try {
-    let tokenRes = await fetch(`/api/loyalty/token/${qrId}`);
-    if (!current()) return;
-    if (tokenRes.status === 401 || tokenRes.status === 403) {
-      showCustomerVerification(qrId);
-      return;
-    }
+    const tokenRes = await fetch(`/api/loyalty/token/${qrId}`);
     const tokenData = await tokenRes.json();
     if (!current()) return;
 
@@ -1915,22 +1938,6 @@ async function verifyQrCode(qrId) {
       renderLoyaltyInfo(loyaltyCustomerInfo);
       renderRewardSelection(loyaltyCustomerInfo?.rewards || []);
     }
-    const logout = document.createElement('button');
-    logout.type = 'button';
-    logout.className = 'verification-button';
-    logout.textContent = 'Déconnecter la carte';
-    logout.addEventListener('click', async () => {
-      logout.disabled = true;
-      try {
-        const response = await fetch('/api/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        if (!response.ok) throw new Error();
-        pendingQrId = null;
-        resetLoyaltyUI();
-        confirmPaymentBtn.style.display = 'none';
-        showCustomerVerification(qrId);
-      } catch { logout.disabled = false; showToast('Déconnexion indisponible. Réessayez.'); }
-    });
-    qrResult.appendChild(logout);
 
     if (confirmPaymentBtn) {
       confirmPaymentBtn.textContent = `Confirmer le paiement — ${getEffectivePaymentTotal().toFixed(3)} DT`;

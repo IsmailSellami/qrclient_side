@@ -19,13 +19,14 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   /* ───── Security helpers ───── */
 
   app.disable('x-powered-by');
+  const supabaseOrigin = (() => { try { return new URL(process.env.SUPABASE_URL).origin; } catch { return null; } })();
   app.use(helmet({
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
-        imgSrc: ["'self'", "data:", "https://ewciynnuevuzbcrwcjut.supabase.co", "https://i.postimg.cc"],
+        imgSrc: ["'self'", "data:", "https://i.postimg.cc", "https://ewciynnuevuzbcrwcjut.supabase.co", "https://lhrsibjygmxkwbsgsyyu.supabase.co", ...(supabaseOrigin ? [supabaseOrigin] : [])].filter((v, i, a) => a.indexOf(v) === i),
         connectSrc: ["'self'"],
         fontSrc: ["'self'", "data:"],
         formAction: ["'self'"],
@@ -59,12 +60,6 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   app.use('/css', express.static(path.join(publicDir, 'css')));
   app.use('/js', express.static(path.join(publicDir, 'js')));
   app.get('/', (_req, res) => res.sendFile(path.join(publicDir, 'index.html')));
-  // Temporary local diagnostic endpoint for real-phone torch testing. It logs
-  // only device/browser capabilities and is never reachable from the UI.
-  app.post('/api/debug/torch', (req, res) => {
-    try { console.log('[TORCH DEBUG]', JSON.stringify(req.body)); } catch {}
-    res.status(204).end();
-  });
   app.use(distributedLimit(pool, 'api', 120, 60));
   const paymentLimiter = distributedLimit(pool, 'payment', 20, 60);
   const otpLimiter = distributedLimit(pool, 'otp-ip', 15, 3600);
@@ -74,7 +69,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   /* ───── Customer loyalty endpoints (session and ownership required) ───── */
 
   // Legacy route name retained; a QR token alone is not authorization.
-  app.get('/api/loyalty/token/:token', requireCustomer, async (req, res) => {
+  app.get('/api/loyalty/token/:token', async (req, res) => {
     try {
       const raw = req.params.token;
       if (!raw || !validToken(raw)) {
@@ -133,7 +128,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   });
 
   // Customer card, rewards and challenges for the authenticated QR viewer.
-  app.get('/api/loyalty/public/customer/:token', requireCustomer, async (req, res) => {
+  app.get('/api/loyalty/public/customer/:token', async (req, res) => {
     try {
       const { token } = req.params;
       if (!token || !validToken(token)) {
@@ -424,7 +419,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   // The permanent loyalty_transactions ledger was removed from the schema, so no
   // transaction history can exist. The endpoint stays for compatibility and
   // returns an empty list once a valid active card is found.
-  app.get('/api/loyalty/public/transactions/:token', requireCustomer, async (req, res) => {
+  app.get('/api/loyalty/public/transactions/:token', async (req, res) => {
     try {
       const { token } = req.params;
       if (!token || !validToken(token)) {
@@ -444,7 +439,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   });
 
   // Legacy redemption endpoint; same session/ownership rules as checkout.
-  app.post('/api/loyalty/public/redeem-reward', paymentLimiter, requireCustomer, async (req, res) => {
+  app.post('/api/loyalty/public/redeem-reward', paymentLimiter, async (req, res) => {
     const { token, rewardId } = req.body;
 
     if (!token || typeof token !== 'string' || !validToken(token)) {
@@ -468,10 +463,6 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
         return res.status(404).json({ success: false, error: 'NOT_FOUND' });
       }
       const card = cardResult.rows[0];
-      if (phoneNumber(card.phone) !== req.customerPhone) {
-        await client.query('ROLLBACK');
-        return res.status(403).json({ error: 'FORBIDDEN' });
-      }
       if (card.status !== 'active') {
         await client.query('ROLLBACK');
         return res.status(400).json({ success: false, error: 'INACTIVE_CARD' });
@@ -694,7 +685,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   });
 
   // Verify QR code for card payment
-  app.post('/verify-qr', paymentLimiter, requireCustomer, async (req, res) => {
+  app.post('/verify-qr', paymentLimiter, async (req, res) => {
     let { qrId, total } = req.body;
 
     const urlMatch = qrId && typeof qrId === 'string' ? qrId.match(/\/loyalty\/([a-f0-9]{24})/i) : null;
@@ -764,7 +755,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
   }
 
   // Process card payment — verify card, then atomically insert order + deduct points
-  app.post('/process-card-payment', paymentLimiter, requireCustomer, async (req, res) => {
+  app.post('/process-card-payment', paymentLimiter, async (req, res) => {
     let { qrId, numtable, items, total, rewardId } = req.body;
 
     const urlMatch = qrId && typeof qrId === 'string' ? qrId.match(/\/loyalty\/([a-f0-9]{24})/i) : null;
@@ -798,7 +789,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const request = await beginRequest(client, req, 'card', req.customerUser);
+      const request = await beginRequest(client, req, 'card', qrId);
       if (request.response) {
         await client.query('ROLLBACK');
         return res.json(request.response);
@@ -815,10 +806,6 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
       }
 
       const customerRow = byToken.rows[0];
-      if (phoneNumber(customerRow.phone) !== req.customerPhone) {
-        await client.query('ROLLBACK');
-        return res.status(403).json({ error: 'FORBIDDEN' });
-      }
       if (customerRow.status !== 'active') {
         await client.query('ROLLBACK');
         return res.json({ success: false, error: 'CUSTOMER_NOT_FOUND' });

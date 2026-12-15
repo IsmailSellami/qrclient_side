@@ -24,6 +24,34 @@ export const pool = new pg.Pool({
 // pg removes the failed idle client; a later query can open a new connection.
 pool.on('error', () => console.error('Idle database connection failed'));
 
+// New/empty Supabase projects (different .env) may not have the security tables
+// this app relies on for rate limiting and idempotent checkout. Create only the
+// minimal schema/tables (non-destructive) so the app can run against any DB.
+let securitySchemaReady;
+export function ensureSecuritySchema(db = pool) {
+  if (!securitySchemaReady) {
+    securitySchemaReady = (async () => {
+      await db.query(`
+        CREATE SCHEMA IF NOT EXISTS app_private;
+        CREATE TABLE IF NOT EXISTS app_private.rate_limits (
+          key text PRIMARY KEY, bucket bigint NOT NULL, hits integer NOT NULL,
+          expires_at timestamptz NOT NULL DEFAULT now() + interval '2 hours'
+        );
+        CREATE INDEX IF NOT EXISTS rate_limits_expiry ON app_private.rate_limits(expires_at);
+        CREATE TABLE IF NOT EXISTS app_private.checkout_requests (
+          scope text NOT NULL, key text NOT NULL, principal text NOT NULL,
+          digest text NOT NULL, response jsonb NOT NULL,
+          created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(scope,key)
+        );
+      `);
+    })().catch(err => {
+      securitySchemaReady = null; // allow retry on next request
+      throw err;
+    });
+  }
+  return securitySchemaReady;
+}
+
 export function getPoolOptions(connectionString) {
   let clean = getConnectionString(connectionString);
   if (clean) {

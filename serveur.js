@@ -2,7 +2,7 @@ import 'dotenv/config';
 import dns from 'node:dns';
 import { pathToFileURL } from 'node:url';
 import { createApp } from './server/app.js';
-import { pool, supabase, authFactory } from './server/database.js';
+import { pool, supabase, authFactory, ensureSecuritySchema } from './server/database.js';
 import { safeLog } from './server/security.js';
 
 dns.setDefaultResultOrder('verbatim');
@@ -11,6 +11,7 @@ export const app = createApp({ pool, supabase, authFactory, local: true, port })
 
 export async function startServer() {
   if (!process.env.DATABASE_URL) throw new Error('Missing DATABASE_URL');
+  await ensureSecuritySchema(pool);
   return new Promise((resolve, reject) => {
     const server = app.listen(port);
     server.once('error', reject);

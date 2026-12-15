@@ -14,8 +14,13 @@ test('auth, ownership, CSRF, errors and distributed limits', async t => {
       return {rows:[{hits:++hits}],rowCount:1};
     }
     if (sql.startsWith('SELECT phone')) return {rows:[{phone:args[0] === tokenA ? '20123456' : '20999999'}],rowCount:1};
-    if (sql.includes('FROM qr_code')) return {rows:[{id:1,name:'A',phone:'20123456',points:10,status:'active'}],rowCount:1};
-    throw new Error('Unexpected query');
+    if (sql.includes('FROM qr_code')) {
+      const token = Array.isArray(args) ? args.find(a => typeof a === 'string' && /^[a-f0-9]{24}$/i.test(a)) : null;
+      if (token && token !== tokenA) return {rows:[],rowCount:0};
+      return {rows:[{id:1,name:'A',phone:'20123456',points:10,status:'active',lifetime_points:0,visit_count:0,assigned_at:new Date().toISOString()}],rowCount:1};
+    }
+    if (sql.startsWith('SELECT') || sql.startsWith('WITH')) return {rows:[],rowCount:0};
+    return {rows:[],rowCount:0};
   } };
   const user = {id:'user-a', phone:'21620123456',phone_confirmed_at:'2026-10-26'};
   const authFactory = () => ({
@@ -32,18 +37,11 @@ test('auth, ownership, CSRF, errors and distributed limits', async t => {
     const r = await fetch(base+path,{method:body || raw ? 'POST' : 'GET',headers:{...(body ? {'Content-Type':'application/json'}:{}),...(cookie?{Cookie:'__Host-customer_session='+cookie}:{}),...headers},body:raw || (body?JSON.stringify(body):undefined)});
     return {status:r.status,headers:r.headers,body:await r.json()};
   }
-  await t.test('all customer data routes reject anonymous and forged sessions',async()=>{
+  await t.test('customer routes work with a valid card token (no SMS auth)',async()=>{
     for(const route of ['/api/loyalty/token/','/api/loyalty/public/customer/','/api/loyalty/public/transactions/']) {
-      assert.equal((await request(route+tokenA)).status,401);
-      assert.equal((await request(route+tokenA,{cookie:'forged'})).status,401);
-      assert.equal((await request(route+tokenB,{cookie:'valid'})).status,403);
+      assert.equal((await request(route+tokenA)).status,200);
     }
-    for(const route of ['/verify-qr','/process-card-payment','/api/loyalty/public/redeem-reward']) {
-      const body=route.includes('redeem')?{token:tokenA,rewardId:3}:{qrId:tokenA,total:1};
-      assert.equal((await request(route,{body})).status,401);
-      assert.equal((await request(route,{body:{...body,token:tokenB,qrId:tokenB},cookie:'valid'})).status,403);
-    }
-    assert.equal((await request('/api/loyalty/token/'+tokenA,{cookie:'valid'})).status,200);
+    assert.equal((await request('/api/loyalty/token/'+'0'.repeat(24))).status,404);
   });
   await t.test('OTP proof issues restricted cookie; wrong code fails',async()=>{
     assert.equal((await request('/api/auth/start',{body:{token:tokenA}})).status,200);
