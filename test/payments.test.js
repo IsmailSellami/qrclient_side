@@ -27,6 +27,8 @@ export class Database {
     const result = rows => ({ rows, rowCount: rows.length });
     if (q.startsWith('INSERT INTO app_private.rate_limits')) return result([{ hits: 1 }]);
     if (q.startsWith('SELECT pg_advisory')) return result([]);
+    if (q.startsWith('SELECT 1 FROM tablee')) return result([]);
+    if (q.startsWith('INSERT INTO tablee')) return result([]);
     if (q.startsWith('SELECT principal, digest, response FROM app_private.checkout_requests')) return result(this.requests.has(args[0]+args[1]) ? [this.requests.get(args[0]+args[1])] : []);
     if (q.startsWith('INSERT INTO app_private.checkout_requests')) { this.requests.set(args[0]+args[1], {principal:args[2],digest:args[3],response:JSON.parse(args[4])}); return result([]); }
     if (q.startsWith('SELECT response FROM app_private.checkout_requests')) return result(this.requests.has('cash'+args[0]) ? [this.requests.get('cash'+args[0])] : []);

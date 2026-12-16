@@ -9,6 +9,19 @@ import { sameOrigin, distributedLimit, beginRequest, validToken, validId, validR
 
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 
+// A different .env/database may not contain every table the client can send
+// (the site defaults to table 12). orderr.id has an FK to tablee(id), so create
+// the row on demand instead of failing the whole payment with a 23503 error.
+async function ensureTableRow(db, id) {
+  const existing = await db.query('SELECT 1 FROM tablee WHERE id = $1', [id]);
+  if (existing.rowCount === 0) {
+    await db.query(
+      "INSERT INTO tablee (id, lieu, type) VALUES ($1, 'salle 1', 'libre') ON CONFLICT (id) DO NOTHING",
+      [id]
+    );
+  }
+}
+
 export function createApp({ pool, supabase = null, authFactory = null, local = false, port = 3991 }) {
   const app = express();
 
@@ -581,6 +594,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
         return res.json(request.response);
       }
       await client.query('SELECT pg_advisory_xact_lock(198401, $1::integer)', [numtable]);
+      await ensureTableRow(client, numtable);
       const priceMap = await loadPrices(client, items);
       const fullTotal = baseTotal(items, priceMap);
 
@@ -795,6 +809,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
         return res.json(request.response);
       }
       await client.query('SELECT pg_advisory_xact_lock(198401, $1::integer)', [numtable]);
+      await ensureTableRow(client, numtable);
       const priceMap = await loadPrices(client, items);
       let effectiveDiscount = 0;
       let discountedTotal = 0;
