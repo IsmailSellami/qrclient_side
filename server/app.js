@@ -26,7 +26,7 @@ export function createApp({ pool, supabase = null, authFactory = null, local = f
         defaultSrc: ["'self'"],
         scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
-        imgSrc: ["'self'", "data:", "https://i.postimg.cc", "https://ewciynnuevuzbcrwcjut.supabase.co", "https://lhrsibjygmxkwbsgsyyu.supabase.co", ...(supabaseOrigin ? [supabaseOrigin] : [])].filter((v, i, a) => a.indexOf(v) === i),
+        imgSrc: ["'self'", "data:", "https://i.postimg.cc", "https://*.supabase.co", ...(supabaseOrigin ? [supabaseOrigin] : [])].filter((v, i, a) => a.indexOf(v) === i),
         connectSrc: ["'self'"],
         fontSrc: ["'self'", "data:"],
         formAction: ["'self'"],
